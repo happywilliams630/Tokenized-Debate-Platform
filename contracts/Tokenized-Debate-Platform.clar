@@ -163,3 +163,95 @@
 
 (define-read-only (get-argument-count)
   (var-get argument-counter))
+
+
+(define-map user-stats
+  principal
+  {
+    debates-created: uint,
+    arguments-submitted: uint,
+    votes-cast: uint,
+    total-votes-received: uint,
+    achievements-unlocked: (list 10 (string-ascii 20)),
+    highest-single-argument-score: uint,
+    participation-streak: uint,
+    last-activity-block: uint
+  })
+
+(define-private (get-user-stats (user principal))
+  (default-to {
+    debates-created: u0,
+    arguments-submitted: u0,
+    votes-cast: u0,
+    total-votes-received: u0,
+    achievements-unlocked: (list),
+    highest-single-argument-score: u0,
+    participation-streak: u0,
+    last-activity-block: u0
+  } (map-get? user-stats user)))
+
+(define-private (update-user-stats (user principal) (new-stats {debates-created: uint, arguments-submitted: uint, votes-cast: uint, total-votes-received: uint, achievements-unlocked: (list 10 (string-ascii 20)), highest-single-argument-score: uint, participation-streak: uint, last-activity-block: uint}))
+  (map-set user-stats user new-stats))
+
+(define-private (check-and-unlock-achievements (user principal) (stats {debates-created: uint, arguments-submitted: uint, votes-cast: uint, total-votes-received: uint, achievements-unlocked: (list 10 (string-ascii 20)), highest-single-argument-score: uint, participation-streak: uint, last-activity-block: uint}))
+  (let ((current-achievements (get achievements-unlocked stats))
+        (new-achievements (list)))
+    (let ((final-achievements
+      (if (and (>= (get debates-created stats) u1) (is-none (index-of current-achievements "debate-starter")))
+        (unwrap-panic (as-max-len? (append current-achievements "debate-starter") u10))
+        current-achievements)))
+      (let ((final-achievements-2 
+        (if (and (>= (get arguments-submitted stats) u10) (is-none (index-of final-achievements "prolific-arguer")))
+          (unwrap-panic (as-max-len? (append final-achievements "prolific-arguer") u10))
+          final-achievements)))
+        (let ((final-achievements-3
+          (if (and (>= (get votes-cast stats) u50) (is-none (index-of final-achievements-2 "active-voter")))
+            (unwrap-panic (as-max-len? (append final-achievements-2 "active-voter") u10))
+            final-achievements-2)))
+          final-achievements-3)))))
+
+(define-public (update-debate-creator-stats (user principal))
+  (let ((current-stats (get-user-stats user))
+        (updated-stats (merge current-stats {
+          debates-created: (+ (get debates-created current-stats) u1),
+          last-activity-block: stacks-block-height
+        })))
+    (let ((final-stats (merge updated-stats {achievements-unlocked: (check-and-unlock-achievements user updated-stats)})))
+      (update-user-stats user final-stats)
+      (ok true))))
+
+(define-public (update-argument-stats (author principal) (votes-received uint))
+  (let ((current-stats (get-user-stats author))
+        (new-score (if (> votes-received (get highest-single-argument-score current-stats)) votes-received (get highest-single-argument-score current-stats)))
+        (updated-stats (merge current-stats {
+          arguments-submitted: (+ (get arguments-submitted current-stats) u1),
+          total-votes-received: (+ (get total-votes-received current-stats) votes-received),
+          highest-single-argument-score: new-score,
+          last-activity-block: stacks-block-height
+        })))
+    (let ((final-stats (merge updated-stats {achievements-unlocked: (check-and-unlock-achievements author updated-stats)})))
+      (update-user-stats author final-stats)
+      (ok true))))
+
+(define-public (update-voter-stats (voter principal))
+  (let ((current-stats (get-user-stats voter))
+        (updated-stats (merge current-stats {
+          votes-cast: (+ (get votes-cast current-stats) u1),
+          last-activity-block: stacks-block-height
+        })))
+    (let ((final-stats (merge updated-stats {achievements-unlocked: (check-and-unlock-achievements voter updated-stats)})))
+      (update-user-stats voter final-stats)
+      (ok true))))
+
+(define-read-only (get-leaderboard-by-debates)
+  (ok "Leaderboard functionality - would require off-chain indexing for full implementation"))
+
+(define-read-only (get-user-achievements (user principal))
+  (get achievements-unlocked (get-user-stats user)))
+
+(define-read-only (get-user-ranking-score (user principal))
+  (let ((stats (get-user-stats user)))
+    (+ (* (get debates-created stats) u100)
+       (* (get arguments-submitted stats) u50) 
+       (* (get votes-cast stats) u10)
+       (get total-votes-received stats))))
