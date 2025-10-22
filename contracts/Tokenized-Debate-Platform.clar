@@ -255,3 +255,71 @@
        (* (get arguments-submitted stats) u50) 
        (* (get votes-cast stats) u10)
        (get total-votes-received stats))))
+
+(define-map delegations
+  {delegator: principal, debate-id: uint}
+  {delegate: principal, delegated-at: uint})
+
+(define-map delegation-power
+  {user: principal, debate-id: uint}
+  uint)
+
+(define-private (get-delegation-power (user principal) (debate-id uint))
+  (default-to u1 (map-get? delegation-power {user: user, debate-id: debate-id})))
+
+(define-private (increment-delegation-power (user principal) (debate-id uint))
+  (let ((current-power (get-delegation-power user debate-id)))
+    (map-set delegation-power {user: user, debate-id: debate-id} (+ current-power u1))))
+
+(define-private (decrement-delegation-power (user principal) (debate-id uint))
+  (let ((current-power (get-delegation-power user debate-id)))
+    (if (> current-power u1)
+      (map-set delegation-power {user: user, debate-id: debate-id} (- current-power u1))
+      (map-delete delegation-power {user: user, debate-id: debate-id}))))
+
+(define-public (delegate-voting-power (debate-id uint) (delegate principal))
+  (let ((debate (unwrap! (map-get? debates debate-id) err-not-found))
+        (current-block stacks-block-height))
+    (asserts! (< current-block (get ends-at debate)) err-invalid-state)
+    (asserts! (is-eq (get status debate) "active") err-invalid-state)
+    (asserts! (not (is-eq tx-sender delegate)) err-unauthorized)
+    (match (map-get? delegations {delegator: tx-sender, debate-id: debate-id})
+      existing-delegation
+        (begin
+          (decrement-delegation-power (get delegate existing-delegation) debate-id)
+          (increment-delegation-power delegate debate-id)
+          (map-set delegations {delegator: tx-sender, debate-id: debate-id}
+            {delegate: delegate, delegated-at: current-block})
+          (ok true))
+      (begin
+        (increment-delegation-power delegate debate-id)
+        (map-set delegations {delegator: tx-sender, debate-id: debate-id}
+          {delegate: delegate, delegated-at: current-block})
+        (ok true)))))
+
+(define-public (revoke-delegation (debate-id uint))
+  (let ((delegation (unwrap! (map-get? delegations {delegator: tx-sender, debate-id: debate-id}) err-not-found)))
+    (decrement-delegation-power (get delegate delegation) debate-id)
+    (map-delete delegations {delegator: tx-sender, debate-id: debate-id})
+    (ok true)))
+
+(define-public (vote-with-delegation (argument-id uint) (support bool))
+  (let ((argument (unwrap! (map-get? arguments argument-id) err-not-found))
+        (debate (unwrap! (map-get? debates (get debate-id argument)) err-not-found))
+        (current-block stacks-block-height)
+        (voting-power (get-delegation-power tx-sender (get debate-id argument))))
+    (asserts! (< current-block (get ends-at debate)) err-invalid-state)
+    (asserts! (is-eq (get status debate) "active") err-invalid-state)
+    (asserts! (not (is-eq tx-sender (get author argument))) err-unauthorized)
+    (map-set user-votes {voter: tx-sender, argument-id: argument-id}
+      {support: support, voted-at: current-block})
+    (if support
+      (map-set arguments argument-id (merge argument {votes-for: (+ (get votes-for argument) voting-power)}))
+      (map-set arguments argument-id (merge argument {votes-against: (+ (get votes-against argument) voting-power)})))
+    (ok voting-power)))
+
+(define-read-only (get-delegation (delegator principal) (debate-id uint))
+  (map-get? delegations {delegator: delegator, debate-id: debate-id}))
+
+(define-read-only (get-voting-power (user principal) (debate-id uint))
+  (get-delegation-power user debate-id))
