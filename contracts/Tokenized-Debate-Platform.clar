@@ -5,6 +5,11 @@
 (define-constant err-invalid-state (err u103))
 (define-constant err-insufficient-balance (err u104))
 
+(define-constant err-stake-too-low (err u105))
+(define-constant err-already-staked (err u106))
+(define-constant err-no-stake (err u107))
+(define-constant min-stake-amount u10)
+
 (define-data-var debate-counter uint u0)
 (define-data-var argument-counter uint u0)
 (define-data-var base-reward uint u100)
@@ -323,3 +328,81 @@
 
 (define-read-only (get-voting-power (user principal) (debate-id uint))
   (get-delegation-power user debate-id))
+
+(define-map argument-stakes
+  {staker: principal, argument-id: uint}
+  {amount: uint, position: bool, staked-at: uint})
+
+(define-map argument-stake-pools
+  uint
+  {total-for: uint, total-against: uint})
+
+(define-private (get-stake-pool (argument-id uint))
+  (default-to {total-for: u0, total-against: u0} 
+    (map-get? argument-stake-pools argument-id)))
+
+(define-public (stake-on-argument (argument-id uint) (amount uint) (position bool))
+  (let ((argument (unwrap! (map-get? arguments argument-id) err-not-found))
+        (debate (unwrap! (map-get? debates (get debate-id argument)) err-not-found))
+        (current-block stacks-block-height)
+        (pool (get-stake-pool argument-id)))
+    (asserts! (< current-block (get ends-at debate)) err-invalid-state)
+    (asserts! (is-eq (get status debate) "active") err-invalid-state)
+    (asserts! (>= amount min-stake-amount) err-stake-too-low)
+    (asserts! (is-none (map-get? argument-stakes {staker: tx-sender, argument-id: argument-id})) 
+      err-already-staked)
+    (try! (subtract-balance tx-sender amount))
+    (map-set argument-stakes {staker: tx-sender, argument-id: argument-id}
+      {amount: amount, position: position, staked-at: current-block})
+    (if position
+      (map-set argument-stake-pools argument-id 
+        (merge pool {total-for: (+ (get total-for pool) amount)}))
+      (map-set argument-stake-pools argument-id 
+        (merge pool {total-against: (+ (get total-against pool) amount)})))
+    (ok true)))
+
+(define-public (withdraw-stake (argument-id uint))
+  (let ((stake (unwrap! (map-get? argument-stakes {staker: tx-sender, argument-id: argument-id}) 
+          err-no-stake))
+        (argument (unwrap! (map-get? arguments argument-id) err-not-found))
+        (debate (unwrap! (map-get? debates (get debate-id argument)) err-not-found))
+        (current-block stacks-block-height)
+        (pool (get-stake-pool argument-id)))
+    (asserts! (< current-block (get ends-at debate)) err-invalid-state)
+    (asserts! (is-eq (get status debate) "active") err-invalid-state)
+    (if (get position stake)
+      (map-set argument-stake-pools argument-id 
+        (merge pool {total-for: (- (get total-for pool) (get amount stake))}))
+      (map-set argument-stake-pools argument-id 
+        (merge pool {total-against: (- (get total-against pool) (get amount stake))})))
+    (add-balance tx-sender (get amount stake))
+    (map-delete argument-stakes {staker: tx-sender, argument-id: argument-id})
+    (ok (get amount stake))))
+
+(define-public (claim-stake-reward (argument-id uint))
+  (let ((stake (unwrap! (map-get? argument-stakes {staker: tx-sender, argument-id: argument-id}) 
+          err-no-stake))
+        (argument (unwrap! (map-get? arguments argument-id) err-not-found))
+        (debate (unwrap! (map-get? debates (get debate-id argument)) err-not-found))
+        (pool (get-stake-pool argument-id)))
+    (asserts! (is-eq (get status debate) "finalized") err-invalid-state)
+    (let ((net-votes (- (get votes-for argument) (get votes-against argument)))
+          (argument-won (> net-votes u0))
+          (staker-won (is-eq argument-won (get position stake))))
+      (map-delete argument-stakes {staker: tx-sender, argument-id: argument-id})
+      (if staker-won
+        (let ((winning-pool (if argument-won (get total-for pool) (get total-against pool)))
+              (losing-pool (if argument-won (get total-against pool) (get total-for pool)))
+              (total-pool (+ winning-pool losing-pool))
+              (reward (if (> winning-pool u0)
+                        (/ (* (get amount stake) total-pool) winning-pool)
+                        (get amount stake))))
+          (add-balance tx-sender reward)
+          (ok reward))
+        (ok u0)))))
+
+(define-read-only (get-stake-info (staker principal) (argument-id uint))
+  (map-get? argument-stakes {staker: staker, argument-id: argument-id}))
+
+(define-read-only (get-argument-pool (argument-id uint))
+  (get-stake-pool argument-id))
